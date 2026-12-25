@@ -644,6 +644,8 @@ type ModalMode =
       subNodes: SubscriptionNode[];
       subFetching?: boolean;
       subError?: string;
+      subVisibleLimit?: number;
+      subNotice?: string;
       subTestMap?: Record<string, ProxyPoolSubLatency>;
       testTargetProviderId?: string;
       testing?: boolean;
@@ -4279,6 +4281,9 @@ let imeComposing = false;
 let lastCompositionEndMs = 0;
 let pendingRenderAfterComposition = false;
 let pendingFullRenderAfterBlur = false;
+// 订阅输入框聚焦/粘贴期间不整页重渲染，避免 iOS 上键盘和粘贴菜单被打断、点击错位
+let pendingPoolRenderAfterBlur = false;
+let poolSubFilterRenderTimer: number | undefined;
 
 function isImeComposingKeyEvent(ev: KeyboardEvent): boolean {
   return (
@@ -11345,6 +11350,94 @@ function formatGroupPickerHint(
   return t("支持网页账号与 API / CLI 混合协同（已选 {0}/30）。", selectedCount);
 }
 
+// ---- 代理池订阅节点：分页渲染 / 去重 / 地区别名过滤 ----
+// 订阅动辄上千条，一次全渲染会把手机拖卡死；列表只渲染一页，
+// 已勾选但不在本页的节点额外补显（同样封顶），勾选状态存在 subNodes 里不丢。
+const POOL_SUB_PAGE_SIZE = 100;
+const POOL_SUB_PAGE_STEP = 200;
+const POOL_SUB_AUTO_SELECT_LIMIT = 60;
+const POOL_SUB_SELECT_MATCHED_LIMIT = 100;
+const POOL_SUB_TEST_LIMIT = 60;
+const POOL_SUB_OPTION_LIMIT = 100;
+
+const POOL_SUB_REGION_ALIASES: Record<string, string[]> = {
+  日本: ["日本", "东京", "大阪", "横滨", "名古屋", "jp", "japan", "tokyo", "osaka"],
+  新加坡: ["新加坡", "狮城", "sg", "singapore"],
+  香港: ["香港", "hk", "hongkong", "hong kong"],
+  台湾: ["台湾", "台北", "tw", "taiwan", "taipei"],
+  美国: ["美国", "洛杉矶", "纽约", "西雅图", "芝加哥", "达拉斯", "us", "usa", "united states", "los angeles", "new york", "seattle"],
+  韩国: ["韩国", "首尔", "kr", "korea", "seoul"],
+  英国: ["英国", "伦敦", "uk", "gb", "london", "united kingdom"],
+  德国: ["德国", "法兰克福", "de", "germany", "frankfurt"],
+  法国: ["法国", "巴黎", "fr", "france", "paris"],
+  加拿大: ["加拿大", "多伦多", "温哥华", "ca", "canada", "toronto", "vancouver"],
+  澳大利亚: ["澳大利亚", "澳洲", "悉尼", "au", "australia", "sydney"],
+  家宽: ["家宽", "住宅", "家庭宽带", "residential", "home", "isp"],
+  东京: ["东京", "tokyo"],
+  大阪: ["大阪", "osaka"],
+  洛杉矶: ["洛杉矶", "los angeles"],
+  纽约: ["纽约", "new york"],
+  伦敦: ["伦敦", "london"],
+  首尔: ["首尔", "seoul"],
+};
+
+function parsePoolSubFilterTerms(draft: string): string[] {
+  return draft
+    .split(/[|,，\s]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function poolSubNodeMatchesTerms(node: SubscriptionNode, terms: string[]): boolean {
+  if (terms.length === 0) return true;
+  const haystack = `${node.name} ${node.server} ${node.protocol}`.toLowerCase();
+  return terms.some((term) => {
+    const aliases = POOL_SUB_REGION_ALIASES[term] ?? [term];
+    return aliases.some((alias) => {
+      // 两三字母的地区代码要按词匹配，避免 "sg" 误伤别的单词中间
+      if (/^[a-z]{2,3}$/.test(alias)) {
+        return new RegExp(`(^|[^a-z])${alias}([^a-z]|$)`).test(haystack);
+      }
+      return haystack.includes(alias);
+    });
+  });
+}
+
+function poolSubNodeEndpointKey(node: SubscriptionNode): string {
+  return `${node.server.trim().toLowerCase()}:${node.port}`;
+}
+
+// 同一节点多协议/多名字重复条目合并：协议+服务器+端口+连接参数全同才算重复，
+// 不同协议共用同一出口的不合并，只在列表上标注「同出口×N」。
+function dedupePoolSubNodes(nodes: SubscriptionNode[]): {
+  nodes: SubscriptionNode[];
+  removed: number;
+} {
+  const byKey = new Map<string, SubscriptionNode>();
+  const order: string[] = [];
+  const score = (n: SubscriptionNode) =>
+    (/家宽|住宅|residential/i.test(n.name) ? 0 : 2) + (n.name.length > 40 ? 1 : 0);
+  for (const node of nodes) {
+    let outboundKey = "";
+    try {
+      outboundKey = JSON.stringify(node.outbound ?? "");
+    } catch {
+      outboundKey = "";
+    }
+    const key = `${node.protocol.toLowerCase()}|${poolSubNodeEndpointKey(node)}|${outboundKey}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, node);
+      order.push(key);
+    } else {
+      const keep = score(node) < score(existing) ? node : existing;
+      byKey.set(key, { ...keep, enabled: existing.enabled || node.enabled });
+    }
+  }
+  const deduped = order.map((k) => byKey.get(k)!);
+  return { nodes: deduped, removed: nodes.length - deduped.length };
+}
+
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   const platform = state.platform;
   if (modal.kind === "none") {
@@ -14973,13 +15066,27 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter((s) => s && !s.startsWith("#")).length;
-    const filterTerms = ppModal.subFilterDraft
-      .split(/[|,，\s]+/)
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean);
-    const matchesSubFilter = (name: string) =>
-      filterTerms.length === 0 || filterTerms.some((term) => name.toLowerCase().includes(term));
-    const visibleSubNodes = ppModal.subNodes.filter((n) => matchesSubFilter(n.name));
+    const filterTerms = parsePoolSubFilterTerms(ppModal.subFilterDraft);
+    const matchedSubNodes = ppModal.subNodes.filter((n) =>
+      poolSubNodeMatchesTerms(n, filterTerms)
+    );
+    const subVisibleLimit = Math.max(
+      POOL_SUB_PAGE_SIZE,
+      ppModal.subVisibleLimit ?? POOL_SUB_PAGE_SIZE
+    );
+    const pageSubNodes = matchedSubNodes.slice(0, subVisibleLimit);
+    // 已勾选但排在本页之后的也补显出来（封顶），免得过滤/翻页时以为勾选丢了
+    const enabledBeyondPage = matchedSubNodes
+      .slice(subVisibleLimit)
+      .filter((n) => n.enabled)
+      .slice(0, POOL_SUB_PAGE_SIZE);
+    const visibleSubNodes = [...pageSubNodes, ...enabledBeyondPage];
+    const hiddenSubCount = matchedSubNodes.length - visibleSubNodes.length;
+    const endpointCounts = new Map<string, number>();
+    for (const n of ppModal.subNodes) {
+      const k = poolSubNodeEndpointKey(n);
+      endpointCounts.set(k, (endpointCounts.get(k) ?? 0) + 1);
+    }
     const enabledSubCount = ppModal.subNodes.filter((n) => n.enabled).length;
     const hasSubLatencies = Object.keys(ppModal.subTestMap ?? {}).length > 0;
     const renderSubLatency = (n: SubscriptionNode) => {
@@ -15011,6 +15118,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       ? [
           ...(relayPool.subscriptionNodes ?? [])
             .filter((n) => n.enabled)
+            .slice(0, POOL_SUB_OPTION_LIMIT)
             .map((n) => ({
               id: n.id,
               label: `[${n.protocol.toUpperCase()}] ${n.name}`,
@@ -15129,9 +15237,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 ${
                   activeTab === "sub"
                     ? `
-                      <div class="sync-inline-row">
-                        <input id="pool-sub-url-input" class="modal-input" maxlength="2048" placeholder="${tHtml("粘贴机场订阅链接（Clash / Base64）或 vless:// / ss:// 节点链接")}" value="${escapeHtml(ppModal.subUrlDraft)}" autocomplete="off" spellcheck="false" ${busyPool ? "disabled" : ""} />
-                        <button id="pool-sub-fetch-btn" class="btn mini-test-btn" type="button" ${busyPool ? "disabled" : ""}>${subFetching ? t("解析中...") : t("拉取解析")}</button>
+                      <div class="sync-inline-row pool-sub-url-row">
+                        <textarea id="pool-sub-url-input" class="modal-input pool-sub-url-textarea" rows="2" maxlength="8192" placeholder="${tHtml("点这里粘贴机场订阅链接（Clash / Base64）或 vless:// / ss:// 节点链接")}" autocomplete="off" autocapitalize="off" spellcheck="false" ${busyPool ? "disabled" : ""}>${escapeHtml(ppModal.subUrlDraft)}</textarea>
+                        <button id="pool-sub-fetch-btn" class="btn mini-test-btn pool-sub-fetch-btn" type="button" ${busyPool ? "disabled" : ""}>${subFetching ? t("解析中...") : t("拉取解析")}</button>
                       </div>
                       ${
                         ppModal.subError
@@ -15142,30 +15250,41 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         ppModal.subNodes.length > 0
                           ? `
                             <div class="sync-inline-row pool-sub-filter-row">
-                              <input id="pool-sub-filter-input" class="modal-input" maxlength="80" placeholder="${tHtml("按地区/关键词过滤，如：美国|日本|新加坡")}" value="${escapeHtml(ppModal.subFilterDraft)}" ${busyPool ? "disabled" : ""} />
+                              <input id="pool-sub-filter-input" class="modal-input" maxlength="80" placeholder="${tHtml("按地区过滤，如：日本|新加坡|家宽")}" value="${escapeHtml(ppModal.subFilterDraft)}" autocomplete="off" ${busyPool ? "disabled" : ""} />
                               <button id="pool-sub-select-matched-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("仅选匹配")}</button>
                               <button id="pool-sub-select-all-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("全选")}</button>
                               <button id="pool-sub-clear-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("清空")}</button>
                               ${hasSubLatencies ? `<button id="pool-sub-keep-ok-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("仅留可用")}</button><button id="pool-sub-sort-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("按延迟")}</button>` : ""}
                             </div>
+                            <div class="pool-sub-summary">${tHtml("共 {0} 条 · 匹配 {1} 条 · 已选 {2} 条 · 显示 {3} 条", ppModal.subNodes.length, matchedSubNodes.length, enabledSubCount, visibleSubNodes.length)}${ppModal.subNotice ? ` · ${escapeHtml(ppModal.subNotice)}` : ""}</div>
                             <div class="pool-sub-list">
                               ${
                                 visibleSubNodes.length === 0
                                   ? `<div class="modal-hint">${tHtml("无匹配「{0}」的节点", escapeHtml(ppModal.subFilterDraft))}</div>`
                                   : visibleSubNodes
-                                      .map(
-                                        (n) => `
+                                      .map((n) => {
+                                        const dupCount = endpointCounts.get(poolSubNodeEndpointKey(n)) ?? 1;
+                                        return `
                                       <label class="pool-sub-item ${n.enabled ? "checked" : ""}">
                                         <input type="checkbox" data-sub-node-id="${escapeHtml(n.id)}" ${n.enabled ? "checked" : ""} ${busyPool ? "disabled" : ""} />
                                         <span class="pool-proto-tag">${escapeHtml(n.protocol.toUpperCase())}</span>
                                         <span class="pool-sub-name" title="${escapeHtml(`${n.server}:${n.port}`)}">${escapeHtml(n.name)}</span>
+                                        ${dupCount > 1 ? `<span class="pool-dup-tag" title="${escapeHtml(t("与另外 {0} 条共用同一服务器出口，换协议不换 IP", dupCount - 1))}">${tHtml("同出口×{0}", dupCount)}</span>` : ""}
                                         ${renderSubLatency(n)}
                                       </label>
-                                    `
-                                      )
+                                    `;
+                                      })
                                       .join("")
                               }
                             </div>
+                            ${
+                              hiddenSubCount > 0 || subVisibleLimit > POOL_SUB_PAGE_SIZE
+                                ? `<div class="pool-sub-more-row">
+                                    ${hiddenSubCount > 0 ? `<button id="pool-sub-show-more-btn" class="mini-link-btn pool-sub-more-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("显示更多（还剩 {0} 条）", hiddenSubCount)}</button>` : ""}
+                                    ${subVisibleLimit > POOL_SUB_PAGE_SIZE ? `<button id="pool-sub-show-less-btn" class="mini-link-btn pool-sub-more-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("收起")}</button>` : ""}
+                                  </div>`
+                                : ""
+                            }
                           `
                           : `<div class="modal-hint">${tHtml("支持 vmess / vless / ss / trojan / hysteria2 / tuic / anytls。仅监听本机随机端口供绑定账号使用，不改系统代理。")}</div>`
                       }
@@ -15224,13 +15343,20 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   .split(/\r?\n/)
                   .map((s) => s.trim())
                   .filter((s) => s && !s.startsWith("#"));
+                const assignedNodeIds = new Set(
+                  Object.values(ppModal.accountNodeDraft).map((v) => v.trim()).filter(Boolean)
+                );
+                const enabledForOptions = ppModal.subNodes.filter((n) => n.enabled);
                 const draftNodeOptions = [
-                  ...ppModal.subNodes
-                    .filter((n) => n.enabled)
-                    .map((n) => ({
-                      id: n.id,
-                      label: `[${n.protocol.toUpperCase()}] ${n.name}`,
-                    })),
+                  ...[
+                    ...enabledForOptions.slice(0, POOL_SUB_OPTION_LIMIT),
+                    ...enabledForOptions
+                      .slice(POOL_SUB_OPTION_LIMIT)
+                      .filter((n) => assignedNodeIds.has(n.id)),
+                  ].map((n) => ({
+                    id: n.id,
+                    label: `[${n.protocol.toUpperCase()}] ${n.name}`,
+                  })),
                   ...draftManualLines.map((p) => ({
                     id: `manual:${p}`,
                     label: /^(vless|vmess|ss|ssr|trojan|hysteria2|hy2|tuic|anytls):\/\//i.test(p)
@@ -21057,6 +21183,16 @@ function render(): void {
     }
     imeComposing = false;
     pendingRenderAfterComposition = false;
+  }
+  // 订阅链接框聚焦/粘贴期间，后台刷新不许整页重画：
+  // iOS 上重画会收键盘、关粘贴菜单，手指点的位置也跟着错位。失焦后再补画。
+  if (
+    modal.kind === "proxy-pool" &&
+    lastRenderedModalKind === "proxy-pool" &&
+    document.activeElement?.id === "pool-sub-url-input"
+  ) {
+    pendingPoolRenderAfterBlur = true;
+    return;
   }
   document.documentElement.dataset.platform = snapshot.platform;
   const sameModal = modal.kind !== "none" && modal.kind === lastRenderedModalKind;
@@ -28310,16 +28446,43 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
-    document.querySelector<HTMLInputElement>("#pool-sub-url-input")?.addEventListener("input", (ev) => {
+    const poolSubUrlEl = document.querySelector<HTMLTextAreaElement>("#pool-sub-url-input");
+    poolSubUrlEl?.addEventListener("input", (ev) => {
       if (modal.kind === "proxy-pool") {
-        modal.subUrlDraft = (ev.currentTarget as HTMLInputElement).value;
+        modal.subUrlDraft = (ev.currentTarget as HTMLTextAreaElement).value;
         modal.subError = undefined;
         modal.error = undefined;
+      }
+    });
+    poolSubUrlEl?.addEventListener("blur", () => {
+      if (pendingPoolRenderAfterBlur) {
+        pendingPoolRenderAfterBlur = false;
+        requestAnimationFrame(() => {
+          if (document.activeElement?.id !== "pool-sub-url-input") render();
+        });
       }
     });
     document.querySelector<HTMLInputElement>("#pool-sub-filter-input")?.addEventListener("input", (ev) => {
       if (modal.kind !== "proxy-pool") return;
       modal.subFilterDraft = (ev.currentTarget as HTMLInputElement).value;
+      modal.subVisibleLimit = POOL_SUB_PAGE_SIZE;
+      // 防抖：别每打一个字就整页重画，手指和光标都容易错位
+      if (poolSubFilterRenderTimer !== undefined) {
+        window.clearTimeout(poolSubFilterRenderTimer);
+      }
+      poolSubFilterRenderTimer = window.setTimeout(() => {
+        poolSubFilterRenderTimer = undefined;
+        render();
+      }, 180);
+    });
+    document.querySelector("#pool-sub-show-more-btn")?.addEventListener("click", () => {
+      if (modal.kind !== "proxy-pool") return;
+      modal.subVisibleLimit = (modal.subVisibleLimit ?? POOL_SUB_PAGE_SIZE) + POOL_SUB_PAGE_STEP;
+      render();
+    });
+    document.querySelector("#pool-sub-show-less-btn")?.addEventListener("click", () => {
+      if (modal.kind !== "proxy-pool") return;
+      modal.subVisibleLimit = POOL_SUB_PAGE_SIZE;
       render();
     });
     document.querySelector("#pool-sub-fetch-btn")?.addEventListener("click", async () => {
@@ -28331,9 +28494,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
         return;
       }
+      // 先收键盘再重渲染，免得 iOS 上焦点还留在输入框导致渲染被延后
+      document.querySelector<HTMLTextAreaElement>("#pool-sub-url-input")?.blur();
       cur.subFetching = true;
       cur.subError = undefined;
       cur.error = undefined;
+      cur.subNotice = undefined;
       render();
       try {
         let timerId: ReturnType<typeof setTimeout> | undefined;
@@ -28348,20 +28514,29 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         ]).finally(() => {
           if (timerId !== undefined) clearTimeout(timerId);
         });
-        const terms = cur.subFilterDraft
-          .split(/[|,，\s]+/)
-          .map((s) => s.trim().toLowerCase())
-          .filter(Boolean);
-        const mapped = fetched.map((n, idx) => ({
-          ...n,
-          enabled:
-            terms.length > 0
-              ? terms.some((t) => n.name.toLowerCase().includes(t))
-              : idx < 40,
-        }));
+        const terms = parsePoolSubFilterTerms(cur.subFilterDraft);
+        const { nodes: deduped, removed } = dedupePoolSubNodes(fetched);
+        // 不再默认勾前 40 条凑数：有过滤词才自动勾匹配的（封顶），
+        // 没过滤词就一条不勾，先按地区过滤再挑，测速和保存都不会带一堆无关节点
+        let autoSelected = 0;
+        const mapped = deduped.map((n) => {
+          const matched = terms.length > 0 && poolSubNodeMatchesTerms(n, terms);
+          const enabled = matched && autoSelected < POOL_SUB_AUTO_SELECT_LIMIT;
+          if (enabled) autoSelected += 1;
+          return { ...n, enabled };
+        });
         if (modal === cur) {
           cur.subNodes = mapped;
           cur.subTestMap = undefined;
+          cur.subVisibleLimit = POOL_SUB_PAGE_SIZE;
+          const notes: string[] = [];
+          if (removed > 0) notes.push(t("已合并 {0} 条重复", removed));
+          if (terms.length === 0) {
+            notes.push(t("先按地区过滤（如日本|新加坡），再勾选要用的节点"));
+          } else if (autoSelected >= POOL_SUB_AUTO_SELECT_LIMIT) {
+            notes.push(t("只自动勾选前 {0} 条匹配节点", POOL_SUB_AUTO_SELECT_LIMIT));
+          }
+          cur.subNotice = notes.length > 0 ? notes.join("；") : undefined;
         }
       } catch (err) {
         if (modal === cur) cur.subError = String(err);
@@ -28374,25 +28549,37 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
     document.querySelector("#pool-sub-select-matched-btn")?.addEventListener("click", () => {
       if (modal.kind !== "proxy-pool") return;
-      const terms = modal.subFilterDraft
-        .split(/[|,，\s]+/)
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean);
-      modal.subNodes = modal.subNodes.map((n) => ({
-        ...n,
-        enabled:
-          terms.length === 0 || terms.some((t) => n.name.toLowerCase().includes(t)),
-      }));
+      const terms = parsePoolSubFilterTerms(modal.subFilterDraft);
+      let selected = 0;
+      modal.subNodes = modal.subNodes.map((n) => {
+        const matched = poolSubNodeMatchesTerms(n, terms);
+        const enabled = matched && selected < POOL_SUB_SELECT_MATCHED_LIMIT;
+        if (enabled) selected += 1;
+        return { ...n, enabled };
+      });
+      modal.subNotice =
+        selected >= POOL_SUB_SELECT_MATCHED_LIMIT
+          ? t("匹配太多，只勾选前 {0} 条，缩小过滤词可换一批", POOL_SUB_SELECT_MATCHED_LIMIT)
+          : undefined;
       render();
     });
     document.querySelector("#pool-sub-select-all-btn")?.addEventListener("click", () => {
       if (modal.kind !== "proxy-pool") return;
-      modal.subNodes = modal.subNodes.map((n) => ({ ...n, enabled: true }));
+      // 全选上千条会把测速、保存和下拉框全拖卡，封顶并明说
+      modal.subNodes = modal.subNodes.map((n, idx) => ({
+        ...n,
+        enabled: idx < POOL_SUB_SELECT_MATCHED_LIMIT,
+      }));
+      modal.subNotice =
+        modal.subNodes.length > POOL_SUB_SELECT_MATCHED_LIMIT
+          ? t("节点太多，只勾选前 {0} 条；建议按地区过滤后勾选", POOL_SUB_SELECT_MATCHED_LIMIT)
+          : undefined;
       render();
     });
     document.querySelector("#pool-sub-clear-btn")?.addEventListener("click", () => {
       if (modal.kind !== "proxy-pool") return;
       modal.subNodes = modal.subNodes.map((n) => ({ ...n, enabled: false }));
+      modal.subNotice = undefined;
       render();
     });
     document.querySelector("#pool-sub-keep-ok-btn")?.addEventListener("click", () => {
@@ -28606,12 +28793,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const cur = modal;
       if (cur.kind !== "proxy-pool" || cur.testing || cur.subFetching) return;
       const targetTab = cur.sourceTab;
+      // 测速只测已勾选、且在当前过滤范围内的节点，封顶，避免上千条一起测卡死
+      const subTestTerms = parsePoolSubFilterTerms(cur.subFilterDraft);
+      const subNodesToTestAll = cur.subNodes.filter(
+        (n) => n.enabled && poolSubNodeMatchesTerms(n, subTestTerms)
+      );
+      const subNodesToTest = subNodesToTestAll.slice(0, POOL_SUB_TEST_LIMIT);
       if (targetTab === "sub") {
-        if (!cur.subNodes.some((n) => n.enabled)) {
-          cur.subError = t("请先勾选至少 1 个订阅节点");
+        if (subNodesToTest.length === 0) {
+          cur.subError =
+            subTestTerms.length > 0 && cur.subNodes.some((n) => n.enabled)
+              ? t("当前过滤范围内没有已勾选节点，先清空过滤或勾选匹配节点")
+              : t("请先勾选至少 1 个订阅节点");
           render();
           return;
         }
+        cur.subNotice =
+          subNodesToTestAll.length > POOL_SUB_TEST_LIMIT
+            ? t("已勾选太多，只测前 {0} 条", POOL_SUB_TEST_LIMIT)
+            : undefined;
       } else {
         const lines = cur.proxiesDraft
           .split(/\r?\n/)
@@ -28642,12 +28842,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           const res = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
             providerId: targetProviderId,
             rawProxies: [],
-            subscriptionNodes: cur.subNodes,
+            subscriptionNodes: subNodesToTest,
             bypassTun: cur.bypassTunDraft,
             enableIpv6: cur.relayEnableIpv6Draft,
           });
           if (modal === cur) {
-            const nextMap: Record<string, ProxyPoolSubLatency> = {};
+            const nextMap: Record<string, ProxyPoolSubLatency> = { ...(cur.subTestMap ?? {}) };
             for (const r of res) {
               if (r.nodeId) {
                 nextMap[r.nodeId] = {

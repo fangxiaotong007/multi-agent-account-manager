@@ -19079,3 +19079,173 @@ html[data-theme="dark"] .pool-warn-hint {
   border-color: rgba(248, 113, 113, 0.32);
   background: rgba(239, 68, 68, 0.1);
 }
+
+/* ---- 代理池弹窗：手指点击精准度（iOS 16 实测反馈） ----
+   弹窗太高时标题/关闭×会被顶出屏幕、输入框太小点不准、
+   13px 字号会触发 iOS 自动放大导致点击错位。这里统一：
+   头尾固定可见、所有可点区域至少约 44px、输入字号 16px。 */
+.proxy-pool-modal {
+  max-height: min(86vh, calc(100dvh - 96px));
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.proxy-pool-modal-head {
+  position: sticky;
+  top: -16px;
+  z-index: 5;
+  margin: -16px -16px 10px;
+  padding: 12px 16px 10px;
+  background: #ffffff;
+  border-bottom: 1px solid var(--border);
+}
+:root[data-theme="dark"] .proxy-pool-modal-head {
+  background: var(--bg-card, #1c1c1e);
+}
+.proxy-pool-modal .modal-close-x {
+  width: 44px;
+  height: 44px;
+  margin: -6px -6px -6px 0;
+}
+.proxy-pool-modal .modal-close-x svg {
+  width: 16px;
+  height: 16px;
+}
+.proxy-pool-modal .modal-footer {
+  position: sticky;
+  bottom: -16px;
+  z-index: 5;
+  margin: 4px -16px -16px;
+  padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px));
+  background: #ffffff;
+  border-top: 1px solid var(--border);
+}
+:root[data-theme="dark"] .proxy-pool-modal .modal-footer {
+  background: var(--bg-card, #1c1c1e);
+}
+.proxy-pool-modal .modal-footer .btn {
+  min-height: 48px;
+  padding: 0 18px;
+  font-size: 14px;
+}
+.proxy-pool-modal .modal-input {
+  min-height: 48px;
+  height: auto;
+  padding: 10px 12px;
+  font-size: 16px;
+  touch-action: manipulation;
+}
+.proxy-pool-modal .pool-sub-url-row {
+  align-items: stretch;
+  flex-wrap: nowrap;
+}
+.proxy-pool-modal .pool-sub-url-textarea {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 56px;
+  line-height: 1.35;
+  word-break: break-all;
+  resize: none;
+}
+.proxy-pool-modal .pool-sub-fetch-btn {
+  min-height: 56px;
+  height: auto;
+  padding: 0 16px;
+  font-size: 14px;
+  align-self: stretch;
+}
+.proxy-pool-modal .mini-test-btn {
+  min-height: 48px;
+  height: auto;
+  padding: 0 14px;
+  font-size: 13px;
+}
+.proxy-pool-modal .mini-select {
+  min-height: 48px;
+  font-size: 14px;
+  padding: 0 8px;
+}
+.proxy-pool-modal .pool-source-tab {
+  min-height: 44px;
+  padding: 8px 14px;
+  font-size: 13px;
+}
+.proxy-pool-modal .pool-tab-btn {
+  min-height: 44px;
+  padding: 8px 14px;
+  font-size: 12.5px;
+}
+.proxy-pool-modal .mini-link-btn {
+  min-height: 44px;
+  padding: 10px 10px;
+  font-size: 13px;
+  touch-action: manipulation;
+}
+.proxy-pool-modal .preset-chip {
+  min-height: 44px;
+  padding: 8px 14px;
+  font-size: 12.5px;
+}
+.proxy-pool-modal .pool-bypass-tun-row {
+  min-height: 44px;
+  padding: 6px 2px;
+  font-size: 13px;
+}
+.proxy-pool-modal input[type="checkbox"] {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  accent-color: var(--primary);
+}
+.pool-sub-summary {
+  font-size: 12px;
+  color: var(--text-sub);
+  line-height: 1.5;
+}
+.pool-sub-list {
+  max-height: min(320px, 42dvh);
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.pool-sub-item {
+  min-height: 48px;
+  padding: 8px 10px;
+  gap: 10px;
+  font-size: 13px;
+  touch-action: manipulation;
+}
+.pool-dup-tag {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.14);
+}
+.pool-sub-more-row {
+  display: flex;
+  gap: 8px;
+}
+.pool-sub-more-btn {
+  flex: 1;
+  min-height: 48px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--bg-soft);
+}
+.proxy-pool-modal .pool-account-item {
+  min-height: 52px;
+  padding: 8px 10px;
+}
+.proxy-pool-modal .pool-account-check-label {
+  min-height: 44px;
+  gap: 10px;
+}
+.proxy-pool-modal .pool-account-node-select {
+  min-height: 48px;
+  font-size: 13px;
+}
+.proxy-pool-modal .pool-textarea {
+  min-height: 120px;
+  font-size: 16px;
+}
