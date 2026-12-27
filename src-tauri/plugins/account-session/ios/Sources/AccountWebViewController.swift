@@ -486,6 +486,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   private let popupWebSlot = UIView()
 
   private var mainWebView: WKWebView?
+  private var jsProxyBridge: JsProxyBridge?
   private var popupWebView: WKWebView?
   private var popupCommitted = false
   private var isConnectorOAuthPopup = false
@@ -665,6 +666,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       timer?.invalidate()
       wv?.configuration.userContentController.removeScriptMessageHandler(forName: "diehaoDesktop")
       wv?.configuration.userContentController.removeScriptMessageHandler(forName: "maamDownload")
+      wv?.configuration.userContentController.removeScriptMessageHandler(forName: JsProxyBridge.handlerName)
       for entry in pendingDownloads {
         if #available(iOS 14.5, *), let wk = entry.download as? WKDownload {
           wk.delegate = nil
@@ -848,6 +850,9 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     probeTimer?.invalidate()
     mainWebView?.configuration.userContentController.removeScriptMessageHandler(forName: "diehaoDesktop")
     mainWebView?.configuration.userContentController.removeScriptMessageHandler(forName: "maamDownload")
+    mainWebView?.configuration.userContentController.removeScriptMessageHandler(forName: JsProxyBridge.handlerName)
+    jsProxyBridge?.cancelAll()
+    jsProxyBridge = nil
     mainWebView?.removeFromSuperview()
     mainWebView = nil
 
@@ -878,15 +883,28 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       }
       dataStore = persistentStore
     } else {
-      if let proxyRaw = spec.proxyUrl, !proxyRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        AccountSessionCoordinator.shared.emitSessionFailed(
-          spec: spec,
-          reason: AccountSessionLanguage.text("网页账号代理需要 iOS 17 或更新版本", "Web account proxies require iOS 17 or later")
-        )
-        dismissSafely()
-        return
-      }
+      // iOS 16: no per-WebView proxy API and no
+      // WKWebsiteDataStore(forIdentifier:) (both iOS 17+). Keep the
+      // non-persistent store + LegacyCookieVault login restore, and route
+      // same-origin /api/ fetch calls through the account proxy natively
+      // via JsProxyBridge instead of failing the session.
       dataStore = WKWebsiteDataStore.nonPersistent()
+      if let proxyRaw = spec.proxyUrl, !proxyRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        guard let bridge = JsProxyBridge(
+          proxyRaw: proxyRaw,
+          allowedHosts: spec.allowedHosts,
+          accountUuid: spec.uuid,
+          userAgent: Self.safariUserAgent
+        ) else {
+          AccountSessionCoordinator.shared.emitSessionFailed(
+            spec: spec,
+            reason: AccountSessionLanguage.text("iOS WebView 无法应用账号代理", "iOS WebView could not apply the account proxy")
+          )
+          dismissSafely()
+          return
+        }
+        jsProxyBridge = bridge
+      }
     }
 
     let config = WKWebViewConfiguration()
@@ -904,6 +922,14 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
     config.userContentController.add(WeakScriptMessageProxy(self), name: "diehaoDesktop")
     config.userContentController.add(WeakScriptMessageProxy(self), name: "maamDownload")
+    if jsProxyBridge != nil {
+      config.userContentController.add(WeakScriptMessageProxy(self), name: JsProxyBridge.handlerName)
+      // Must run before hookInitScript so its fetch wrapper (auth/quota
+      // inspection, session verify) wraps the bridged fetch.
+      config.userContentController.addUserScript(
+        WKUserScript(source: JsProxyBridge.script, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+      )
+    }
     config.userContentController.addUserScript(
       WKUserScript(source: Self.hookInitScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
     )
@@ -935,6 +961,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       wv.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
     ])
     mainWebView = wv
+    jsProxyBridge?.webView = wv
 
     if let entryUrl = URL(string: spec.entryUrl) {
       spinner.startAnimating()
@@ -1098,6 +1125,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
     if message.name == "maamDownload" {
       handleJsDownloadMessage(message.body, webView: message.webView)
+      return
+    }
+    if message.name == JsProxyBridge.handlerName {
+      jsProxyBridge?.handle(body: message.body, webView: message.webView)
       return
     }
     guard message.name == "diehaoDesktop" else { return }
