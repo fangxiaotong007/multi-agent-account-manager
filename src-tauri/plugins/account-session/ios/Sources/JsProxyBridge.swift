@@ -305,7 +305,7 @@ final class JsProxyBridge: NSObject, URLSessionDataDelegate {
     didReceive challenge: URLAuthenticationChallenge,
     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
   ) {
-    if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodHTTPProxy,
+    if challenge.protectionSpace.authenticationMethod == "NSURLAuthenticationMethodHTTPProxy",
        let user = proxyUser, !user.isEmpty {
       let credential = URLCredential(user: user, password: proxyPassword ?? "", persistence: .forSession)
       completionHandler(.useCredential, credential)
