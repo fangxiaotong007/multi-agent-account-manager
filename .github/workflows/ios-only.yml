@@ -10,7 +10,7 @@ jobs:
   ios:
     name: iOS (Unsigned IPA) ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -38,7 +38,7 @@ jobs:
           workspaces: ./src-tauri -> target
       - name: Ensure iOS CLI dependencies
         run: |
-          for pkg in xcodegen libimobiledevice cocoapods; do
+          for pkg in xcodegen; do
             brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
           done
       - run: npm ci
